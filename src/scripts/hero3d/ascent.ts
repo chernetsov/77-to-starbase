@@ -79,15 +79,20 @@ export function boosterExhaust(bells: [number, number, number][], bloomLayer: nu
         ${turbulence}
         void main() {
           float d = vJet.y;
-          float mixing = smoothstep(1.0, 36.0, d);
+          float mixing = smoothstep(0.0, 21.0, d);
+          // Fast filaments over slower rolling eddies. The shear layer tears away in
+          // pockets; keep the roots pinned to the bells even when the tail whips sideways.
+          float t = uTime;
+          vec2 flow = vec2(vJet.x * 0.21, d * 0.102 - t * 9.5);
+          float roll = billows(vec2(d * 0.048 - t * 4.1, t * 2.7)) - 0.5;
+          float shear = billows(flow * 0.82 + vec2(roll * 1.7, t * 1.4)) - 0.5;
+          vec2 streak = vec2(vJet.x * 0.96, d * 0.18 - t * 24.0);
+          float grain = billows(streak + vec2(shear * 3.0, roll)) - 0.5;
           float width = 4.5 + d * 0.062;
-          vec2 flow = vec2(vJet.x * 0.21, d * 0.092 - uTime * 6.0);
-          float swirl = billows(flow + 0.8 * billows(flow * 0.71 + uTime * 0.8)) - 0.5;
-          float grain = noise2d(flow * vec2(4.7, 3.4) + uTime * 5.0);
-          float r = abs(vJet.x / width + swirl * mixing * 0.46);
-          float edge = 1.0 - smoothstep(0.68 - mixing * 0.48, 1.0 + mixing * 0.35, r);
-          float density = edge * max(0.0, 1.0 + mixing * (swirl * 3.1 + grain * 0.55 - 0.28));
-          float hot = exp(-d * 0.13) * (1.0 - smoothstep(0.25, 1.0, r));
+          float r = abs(vJet.x / width + mixing * (0.46 * roll + 0.59 * shear + 0.29 * grain));
+          float edge = 1.0 - smoothstep(0.68 - mixing * 0.38, 1.0 + mixing * 0.29, r);
+          float density = edge * max(0.0, 1.0 + mixing * (shear * 3.7 + grain * 1.9 + roll - 0.14));
+          float hot = exp(-d * 0.13) * (1.0 - smoothstep(0.25, 1.0, r)) * (1.0 + grain * 0.7);
           vec3 tint = mix(vec3(1.0, 0.42, 0.14), vec3(0.9, 0.44, 0.38), uClear);
           vec3 light = vec3(1.0, 0.82, 0.62) * hot + tint * density * (1.0 - smoothstep(0.0, 225.0, d));
           gl_FragColor = vec4(light * uPower * mix(1.4, 0.21, uClear), 1.0);
