@@ -99,8 +99,10 @@ const SPEED_OF_SOUND = 343;
 const IGNITION = -2.5;
 // A second, fixed tracking mount up the beach, looking south across the flight path.
 const NORTH_BEACH = new THREE.Vector3(360, 4, -1800);
-const TRACK_FROM = 11.5;
+const TRACK_IN = [11, 12] as const;
+const TRACK_OUT = [32, 33] as const;
 const TRACK_FILL = 0.49;
+const FOCUS_SOFTNESS = 0.7; // CSS pixels at a 900px frame height
 /**
  * The ascent hands over to the ship's return in four beats, on the launch clock: from RETURN_FROM the camera
  * lets the rocket go and comes back down to rest on the pad at PAD_REST; after a held beat, over LAPSE time
@@ -409,6 +411,21 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
   // so a flame hidden behind them doesn't glow through.
   const occluder = new THREE.MeshBasicMaterial({ colorWrite: false });
   const seeThrough: THREE.Object3D[] = [];
+  // Only the two handoffs need both views. Save the finished beach exposure, including its
+  // bloom, then dissolve it over the live long lens without blending the HTML telemetry.
+  const beachFrame = new THREE.FramebufferTexture(1, 1);
+  const dissolve = new FullScreenQuad(new THREE.ShaderMaterial({
+    uniforms: { frame: { value: beachFrame }, weight: { value: 0 } },
+    vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: /* glsl */ `
+      uniform sampler2D frame;
+      uniform float weight;
+      varying vec2 vUv;
+      void main() { gl_FragColor = vec4(texture2D(frame, vUv).rgb, weight); }`,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+  }));
   function present(tracking: boolean) {
     // The shadow map covers only the truck on the beach, well outside the long lens.
     renderer.shadowMap.autoUpdate = !tracking;
@@ -561,6 +578,9 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
     renderer.setSize(width, height, false);
     bloom?.setSize(width, height);
     const px = renderer.getDrawingBufferSize(new THREE.Vector2());
+    beachFrame.dispose();
+    beachFrame.image.width = px.x;
+    beachFrame.image.height = px.y;
     cloudBlur?.setSize(px.x, px.y);
     const scale = Math.min(1, (lowPower ? 360 : 600) / Math.max(px.x, px.y));
     trackingClouds?.setSize(Math.ceil(px.x * scale), Math.ceil(px.y * scale));
@@ -871,22 +891,72 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
     return LOOK_AT.y + alt + THREE.MathUtils.smoothstep(alt, 0, 250) * (MOUNT_H + STACK_H * 0.35 - LOOK_AT.y);
   }
 
-  /** Pull wide for the exhaust, then tighten on the vehicle as it approaches Mach 1. Meter the lens
-   * off the angle between the two ends, so foreshortening doesn't swallow the stack at high elevation. */
-  function trackAscent(time: number) {
-    const wide = THREE.MathUtils.smootherstep(time, 13, 21) - THREE.MathUtils.smootherstep(time, 22, 30);
+  const ease = THREE.MathUtils.smootherstep;
+  const pulse = (x: number, centre: number, width: number) => Math.exp(-(((x - centre) / width) ** 2));
+  const trackAxis = new THREE.Vector3();
+  const padRotation = new THREE.Quaternion();
+  function halfSpan(from: THREE.Vector3) {
+    const base = tmpB.subVectors(stack.position, from);
+    const nose = tmpC.copy(base).addScaledVector(trackAxis, STACK_H);
+    return Math.tan(base.angleTo(nose) / 2);
+  }
+
+  /** Clockwise from screen vertical on an upright camera. */
+  function screenTilt(from: THREE.Vector3, aim: THREE.Vector3) {
+    const forward = tmpB.subVectors(aim, from).normalize();
+    const right = tmpC.crossVectors(forward, UP).normalize();
+    const up = forward.crossVectors(right, forward);
+    return Math.atan2(trackAxis.dot(right), trackAxis.dot(up));
+  }
+
+  /** Match the rocket's apparent height and position on both lenses through the dissolve.
+   * A logarithmic pull back to the beach framing starts just after the vapor cone peaks. */
+  function trackAscent(time: number, north: boolean, zoom: number) {
+    const acquire = ease(time, 9, TRACK_IN[0]);
+    const tight = ease(time, 9, 14.5) - ease(time, 30.3, 34.1);
+    const wide = ease(time, 14.5, 21) - ease(time, 22, 30);
+    trackAxis.copy(UP).applyQuaternion(stack.quaternion);
+    const beachSpan = halfSpan(camBase);
+    const natural = beachSpan / Math.tan(THREE.MathUtils.degToRad(lens.fov * zoom) / 2);
     const fill = (TRACK_FILL - 0.18 * wide) * Math.min(1, (width / frameH) * 1.45);
-    const axis = tmpA.copy(UP).applyQuaternion(stack.quaternion);
-    const base = tmpB.subVectors(stack.position, NORTH_BEACH);
-    const nose = tmpC.copy(base).addScaledVector(axis, STACK_H);
-    const angle = base.angleTo(nose);
-    const fov = 2 * Math.atan(Math.tan(angle / 2) / fill);
-    camera.position.copy(NORTH_BEACH);
-    camera.lookAt(lookNow.copy(stack.position).addScaledVector(axis, STACK_H * (0.26 - 0.24 * wide)));
-    // Small corrections in frame space, independent of the focal length or refresh rate.
-    camera.rotateX(fov * (0.012 * Math.sin(time * 1.6) + 0.003 * Math.sin(time * 5.3)));
-    camera.rotateY(fov * (0.01 * Math.cos(time * 1.2) + 0.002 * Math.sin(time * 7.1)));
+    const size = natural * (fill / natural) ** tight;
+    camera.position.copy(north ? NORTH_BEACH : camBase);
+    const fov = 2 * Math.atan((north ? halfSpan(NORTH_BEACH) : beachSpan) / size);
+    const aim = tmpA.copy(stack.position).addScaledVector(trackAxis, STACK_H * (0.26 - 0.24 * wide));
+    if (!north && time >= TRACK_OUT[0]) {
+      // Near zenith the two cameras see the contrail at different angles. Match its tilt
+      // through the dissolve, then pan down in angular space so the pad doesn't rush up.
+      camera.lookAt(LOOK_AT);
+      padRotation.copy(camera.quaternion);
+      camera.lookAt(aim);
+      camera.rotateZ(screenTilt(NORTH_BEACH, aim) - screenTilt(camBase, aim));
+      camera.quaternion.slerp(padRotation, ease(time, TRACK_OUT[1], PAD_REST));
+    } else {
+      camera.lookAt(lookNow.lerpVectors(look, aim, acquire));
+    }
+
+    // The operator lags a few times during acceleration, corrects, then overshoots slightly.
+    // Drive errors from mission time, not frame count, so slow devices and seeks get the same take.
+    const slip = (at: number) => -pulse(time, at, 0.42) + 0.45 * pulse(time, at + 0.64, 0.32);
+    const pitch = 0.05 * slip(13.4) + 0.036 * slip(18.9) + 0.062 * slip(25.2) + 0.04 * slip(28.7);
+    const yaw = 0.023 * Math.sin(time * 1.23) + 0.012 * Math.sin(time * 2.76) - 0.03 * slip(24.8);
+    const jitter = 0.003 * Math.sin(time * 16.4) + 0.002 * Math.sin(time * 29.1);
+    camera.rotateX(fov * tight * (pitch + 0.017 * Math.sin(time * 2.1) + jitter));
+    camera.rotateY(fov * tight * (yaw + 0.005 * Math.sin(time * 8.7) - jitter * 0.6));
     return THREE.MathUtils.radToDeg(fov) / lens.fov;
+  }
+
+  function focus(time: number, mix: number) {
+    if (!mix) {
+      if (canvas.style.filter) canvas.style.removeProperty('filter');
+      return;
+    }
+    // A little atmospheric softness at full reach. Focus briefly drifts as the lens racks
+    // or the contrast changes against the clouds, then comes back onto the vehicle.
+    const hunt = 1.9 * pulse(time, 12.35, 0.38) + 1.25 * pulse(time, 16.6, 0.25)
+      + 1.6 * pulse(time, 24.95, 0.36) + 0.8 * pulse(time, 28.55, 0.22);
+    const softness = FOCUS_SOFTNESS + 0.15 * Math.sin(time * 3.2) + hunt + 1.4 * (1 - mix);
+    canvas.style.filter = `blur(${(softness * mix * Math.min(1.5, frameH / 900)).toFixed(2)}px)`;
   }
 
   // Dev guard: the truck must never be on screen in the frame it jumps between segments.
@@ -1038,13 +1108,37 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
       camera.rotateY(-parallax.x * PARALLAX.yaw * camK);
       camera.rotateX(-parallax.y * PARALLAX.pitch * camK);
     }
-    // Keep the beach operator following off-camera for the cut back and tilt down to the pad.
-    const tracking = t >= TRACK_FROM && t < RETURN_FROM && !reducedMotion.matches;
-    if (tracking) zoom = trackAscent(t);
-    else if (shake > 0) {
-      camera.rotateX(shake * (0.31 * Math.sin(39 * t) + 0.19 * Math.sin(65 * t)));
-      camera.rotateY(shake * (0.24 * Math.sin(33 * t) + 0.16 * Math.sin(57 * t)));
+    const followStack = !reducedMotion.matches && t > 9 && t < PAD_REST;
+    const mix = followStack ? ease(t, ...TRACK_IN) - ease(t, ...TRACK_OUT) : 0;
+    if (followStack) shake *= 1 - ease(t, 9, TRACK_IN[0]);
+    cloudPuffs.begin();
+    clouds.push(cloudPuffs);
+    puffs.begin();
+    fx.push(puffs);
+    if (mix < 1) {
+      const beachZoom = followStack ? trackAscent(t, false, zoom) : zoom;
+      if (shake > 0) {
+        camera.rotateX(shake * (0.31 * Math.sin(39 * t) + 0.19 * Math.sin(65 * t)));
+        camera.rotateY(shake * (0.24 * Math.sin(33 * t) + 0.16 * Math.sin(57 * t)));
+      }
+      renderView(false, beachZoom);
+      if (mix > 0) renderer.copyFramebufferToTexture(beachFrame);
     }
+    if (mix > 0) {
+      renderView(true, trackAscent(t, true, zoom));
+      if (mix < 1) {
+        (dissolve.material as THREE.ShaderMaterial).uniforms.weight.value = 1 - mix;
+        const auto = renderer.autoClear;
+        renderer.autoClear = false;
+        dissolve.render(renderer);
+        renderer.autoClear = auto;
+      }
+    }
+    focus(t, mix);
+    onHud({ phase, t, mt, alt, vel, tracking: mix >= 0.5, intro: introT, introDone: introT >= 1 && introHold === null, ret });
+  }
+
+  function renderView(tracking: boolean, zoom: number) {
     // At kilometre ranges the normal near plane can't resolve the skin from the frost.
     const near = tracking ? 100 : 0.5;
     if (zoom !== lensZoom || near !== camera.near) {
@@ -1055,15 +1149,10 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
 
     camera.updateMatrixWorld();
     horizon.glow.position.set(camera.position.x, 1200, camera.position.z);
-    cloudPuffs.begin();
-    clouds.push(cloudPuffs);
     cloudPuffs.commit(camera);
-    puffs.begin();
-    fx.push(puffs);
     puffs.commit(camera);
 
     present(tracking);
-    onHud({ phase, t, mt, alt, vel, tracking, intro: introT, introDone: introT >= 1 && introHold === null, ret });
   }
 
   /** Poses the ship, the tower and the drifting clouds for the return at mission time `mt`. */
