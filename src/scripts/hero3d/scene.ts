@@ -4,6 +4,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { buildCondensation } from './ascent';
 import { hermite, monotoneKeys } from './curves';
 import { CYBERTRUCK_LENGTH, type Cybertruck } from './cybertruck';
 import { BELLY_S, BURN, CATCH_BASE_Y, newShipPose, PATH_FROM, shipPose, shipTrack } from './landing';
@@ -45,6 +46,7 @@ import {
   STACK_H,
   STACK_YAW,
   STACKING_PHASES,
+  TILE_EDGE,
   TOWER_OFFSET,
 } from './starship';
 
@@ -61,6 +63,7 @@ export type Hud = {
   mt: number;
   alt: number;
   vel: number;
+  tracking: boolean;
   intro: number;
   introDone: boolean;
   ret: { lapse: number; b: number; engines: number; caught: boolean; heardPower: number; heardDist: number } | null;
@@ -94,6 +97,10 @@ const CAMERA_POS = new THREE.Vector3(480, 2.4, -60);
 const LOOK_AT = new THREE.Vector3(0, 36, 0);
 const SPEED_OF_SOUND = 343;
 const IGNITION = -2.5;
+// A second, fixed tracking mount up the beach, looking south across the flight path.
+const NORTH_BEACH = new THREE.Vector3(360, 4, -1800);
+const TRACK_FROM = 11.5;
+const TRACK_FILL = 0.49;
 /**
  * The ascent hands over to the ship's return in four beats, on the launch clock: from RETURN_FROM the camera
  * lets the rocket go and comes back down to rest on the pad at PAD_REST; after a held beat, over LAPSE time
@@ -185,6 +192,7 @@ function roadRibbon(curve: THREE.Curve<THREE.Vector3>, width: number) {
 export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, onHud: (h: Hud) => void) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
   const lowPower = Math.min(window.innerWidth, window.innerHeight) < 700 || matchMedia('(pointer: coarse)').matches;
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, lowPower ? 1.5 : 1.75));
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 0.62;
@@ -294,7 +302,7 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
   // and vents ride on the ship, which the chopsticks carry during the intro.
   const ship = stack.getObjectByName('ship')!;
   stack.add(buildFrost(R, [[3, BOOSTER_H * 0.47], [BOOSTER_H * 0.53, BOOSTER_H * 0.9]]));
-  const shipFrost = buildFrost(R, [[4, SHIP_H * 0.36], [SHIP_H * 0.4, SHIP_H * 0.58]]);
+  const shipFrost = buildFrost(R, [[4, SHIP_H * 0.36], [SHIP_H * 0.4, SHIP_H * 0.58]], TILE_EDGE);
   ship.add(shipFrost);
   const rig = shipRig(ship);
   const shipFlames = buildShipFlames(rig);
@@ -340,6 +348,9 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
   const plume = buildPlume();
   stack.add(plume.group);
   plume.group.visible = false;
+  const condensation = buildCondensation(R, sunDir);
+  condensation.mesh.position.y = STACK_H - 23;
+  stack.add(condensation.mesh);
   const flameLight = new THREE.PointLight(0xff9a4a, 0, 0, 2);
   flameLight.position.set(0, -6, 0);
   stack.add(flameLight);
@@ -361,6 +372,10 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
   cloudScene.add(cloudPuffs.mesh);
   const cloudBlur = lowPower ? null : new CloudBlur(renderer);
   if (cloudBlur) cloudBlur.radius = 10;
+  // A single out-of-focus cloud can cover the entire long-lens frame dozens of times.
+  // Keep a small target for this shot so neither cut reallocates the full-resolution one.
+  const trackingClouds = renderer.extensions.has('EXT_color_buffer_float') ? new CloudBlur(renderer) : null;
+  if (trackingClouds) trackingClouds.radius = 4;
 
   // Bloom on the engine flames only, as a camera overexposes them into soft halos (sunlit steel is nearly as
   // bright, so a brightness threshold can't pick them out). The flames render alone into their own target, are
@@ -394,14 +409,17 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
   // so a flame hidden behind them doesn't glow through.
   const occluder = new THREE.MeshBasicMaterial({ colorWrite: false });
   const seeThrough: THREE.Object3D[] = [];
-  function present() {
+  function present(tracking: boolean) {
+    // The shadow map covers only the truck on the beach, well outside the long lens.
+    renderer.shadowMap.autoUpdate = !tracking;
     const view = camera.layers.mask;
     camera.layers.set(SKY_LAYER);
     renderer.render(scene, camera);
     camera.layers.mask = view;
     const autoClearColor = renderer.autoClearColor;
     renderer.autoClearColor = false;
-    if (cloudBlur) cloudBlur.render(cloudScene, camera);
+    const blur = tracking ? trackingClouds : cloudBlur;
+    if (blur) blur.render(cloudScene, camera);
     else renderer.render(cloudScene, camera);
     renderer.render(scene, camera);
     renderer.autoClearColor = autoClearColor;
@@ -409,18 +427,21 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
     const mask = camera.layers.mask;
     const bg = scene.background;
     scene.background = null;
-    seeThrough.length = 0;
-    scene.traverseVisible((o) => {
-      const m = (o as THREE.Mesh).material as THREE.Material | undefined;
-      if (o !== scene && (o.layers.isEnabled(FLAME_LAYER) || (m && !Array.isArray(m) && m.transparent) || o === sky)) seeThrough.push(o);
-    });
-    for (const o of seeThrough) o.visible = false;
-    scene.overrideMaterial = occluder;
     renderer.setRenderTarget(bloom.readBuffer);
     renderer.clear();
-    renderer.render(scene, camera);
-    scene.overrideMaterial = null;
-    for (const o of seeThrough) o.visible = true;
+    // From north beach the engines are already clear of the tower and face the camera.
+    if (!tracking) {
+      seeThrough.length = 0;
+      scene.traverseVisible((o) => {
+        const m = (o as THREE.Mesh).material as THREE.Material | undefined;
+        if (o !== scene && (o.layers.isEnabled(FLAME_LAYER) || (m && !Array.isArray(m) && m.transparent) || o === sky)) seeThrough.push(o);
+      });
+      for (const o of seeThrough) o.visible = false;
+      scene.overrideMaterial = occluder;
+      renderer.render(scene, camera);
+      scene.overrideMaterial = null;
+      for (const o of seeThrough) o.visible = true;
+    }
     camera.layers.set(FLAME_LAYER);
     bloom.render();
     camera.layers.mask = mask;
@@ -541,6 +562,8 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
     bloom?.setSize(width, height);
     const px = renderer.getDrawingBufferSize(new THREE.Vector2());
     cloudBlur?.setSize(px.x, px.y);
+    const scale = Math.min(1, (lowPower ? 360 : 600) / Math.max(px.x, px.y));
+    trackingClouds?.setSize(Math.ceil(px.x * scale), Math.ceil(px.y * scale));
     const aspect = width / frameH;
     camera.aspect = aspect;
     // Keep roughly 30° of horizontal view on narrow screens so the truck and tower both fit.
@@ -800,7 +823,7 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
 
   const lens = { fov: 32, offset: 0 };
   let lensK = 0;
-  /** Long-lens zoom during the return, as a fraction of the field of view. */
+  /** Long-lens zoom as a fraction of the field of view. */
   let lensZoom = 1;
   function applyLens() {
     camera.fov = THREE.MathUtils.lerp(fovNow, lens.fov, lensK) * lensZoom;
@@ -846,6 +869,24 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
   /** Aim height: low at rest so the parked truck clears the HUD, then riding with the climbing stack. */
   function lookHeight(alt: number) {
     return LOOK_AT.y + alt + THREE.MathUtils.smoothstep(alt, 0, 250) * (MOUNT_H + STACK_H * 0.35 - LOOK_AT.y);
+  }
+
+  /** Pull wide for the exhaust, then tighten on the vehicle as it approaches Mach 1. Meter the lens
+   * off the angle between the two ends, so foreshortening doesn't swallow the stack at high elevation. */
+  function trackAscent(time: number) {
+    const wide = THREE.MathUtils.smootherstep(time, 13, 21) - THREE.MathUtils.smootherstep(time, 22, 30);
+    const fill = (TRACK_FILL - 0.18 * wide) * Math.min(1, (width / frameH) * 1.45);
+    const axis = tmpA.copy(UP).applyQuaternion(stack.quaternion);
+    const base = tmpB.subVectors(stack.position, NORTH_BEACH);
+    const nose = tmpC.copy(base).addScaledVector(axis, STACK_H);
+    const angle = base.angleTo(nose);
+    const fov = 2 * Math.atan(Math.tan(angle / 2) / fill);
+    camera.position.copy(NORTH_BEACH);
+    camera.lookAt(lookNow.copy(stack.position).addScaledVector(axis, STACK_H * (0.26 - 0.24 * wide)));
+    // Small corrections in frame space, independent of the focal length or refresh rate.
+    camera.rotateX(fov * (0.012 * Math.sin(time * 1.6) + 0.003 * Math.sin(time * 5.3)));
+    camera.rotateY(fov * (0.01 * Math.cos(time * 1.2) + 0.002 * Math.sin(time * 7.1)));
+    return THREE.MathUtils.radToDeg(fov) / lens.fov;
   }
 
   // Dev guard: the truck must never be on screen in the frame it jumps between segments.
@@ -920,10 +961,13 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
         placeStack(alt);
         plume.group.visible = true;
         // Near the pad the steam swallows the flame; as the stack climbs out of it the flame fades over the vapor.
-        plume.update(now, st.spool * (1 - THREE.MathUtils.smoothstep(alt, 2500, 6000) * 0.6), THREE.MathUtils.smoothstep(alt, 120, 500));
-        flameLight.intensity = st.spool * 5e5 * (0.85 + Math.random() * 0.3);
+        const clear = THREE.MathUtils.smoothstep(alt, 120, 500);
+        // On phones the jet itself supplies the light normally added by the bloom pass.
+        plume.update(mt, st.spool * (lowPower ? 1 + 0.85 * clear : 1), clear);
+        condensation.update(mt, reducedMotion.matches ? 0 : vel / SPEED_OF_SOUND);
+        flameLight.intensity = st.spool * THREE.MathUtils.lerp(5e5, 1.4e4, clear) * (1 + 0.1 * Math.sin(45 * mt));
         const heard = t - IGNITION - soundDelay;
-        if (heard > 0) shake = Math.min(1, heard * 2) * Math.max(0, 1 - alt / 3000) * 0.012;
+        if (heard > 0 && !reducedMotion.matches) shake = Math.min(1, heard * 2) * Math.max(0, 1 - alt / 3000) * 0.012;
       }
       if (!launchHeld) {
         // The fast-forward runs the vapor at mission speed, in steps short enough for its drag and fades.
@@ -974,10 +1018,6 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
       lookVel.subVectors(target, look).multiplyScalar(2.5);
       look.lerp(target, 1 - Math.exp(-dt * 2.5));
     }
-    if (zoom !== lensZoom) {
-      lensZoom = zoom;
-      applyLens();
-    }
     const settled = introT >= 1 && introHold === null && (phase === 'idle' || caught);
     const follow = 1 - Math.exp(-dt / (PARALLAX.lag / 3));
     parallax.x += ((settled ? pointerX : 0) - parallax.x) * follow;
@@ -998,9 +1038,19 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
       camera.rotateY(-parallax.x * PARALLAX.yaw * camK);
       camera.rotateX(-parallax.y * PARALLAX.pitch * camK);
     }
-    if (shake > 0) {
-      camera.rotation.x += (Math.random() - 0.5) * shake;
-      camera.rotation.y += (Math.random() - 0.5) * shake;
+    // Keep the beach operator following off-camera for the cut back and tilt down to the pad.
+    const tracking = t >= TRACK_FROM && t < RETURN_FROM && !reducedMotion.matches;
+    if (tracking) zoom = trackAscent(t);
+    else if (shake > 0) {
+      camera.rotateX(shake * (0.31 * Math.sin(39 * t) + 0.19 * Math.sin(65 * t)));
+      camera.rotateY(shake * (0.24 * Math.sin(33 * t) + 0.16 * Math.sin(57 * t)));
+    }
+    // At kilometre ranges the normal near plane can't resolve the skin from the frost.
+    const near = tracking ? 100 : 0.5;
+    if (zoom !== lensZoom || near !== camera.near) {
+      camera.near = near;
+      lensZoom = zoom;
+      applyLens();
     }
 
     camera.updateMatrixWorld();
@@ -1012,8 +1062,8 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
     fx.push(puffs);
     puffs.commit(camera);
 
-    present();
-    onHud({ phase, t, mt, alt, vel, intro: introT, introDone: introT >= 1 && introHold === null, ret });
+    present(tracking);
+    onHud({ phase, t, mt, alt, vel, tracking, intro: introT, introDone: introT >= 1 && introHold === null, ret });
   }
 
   /** Poses the ship, the tower and the drifting clouds for the return at mission time `mt`. */
@@ -1128,6 +1178,7 @@ export function createHeroScene(canvas: HTMLCanvasElement, truck: Cybertruck, on
     }
     placeStack(0);
     plume.group.visible = false;
+    condensation.mesh.visible = false;
     flameLight.intensity = 0;
   }
 

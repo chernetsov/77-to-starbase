@@ -109,7 +109,6 @@ const ARC = 'M8 44 Q220 -4 432 44';
 <script>
   import type { LaunchAudio } from '../scripts/hero3d/audio';
   import type { Chapter, Hud } from '../scripts/hero3d/scene';
-  type Ret = Hud['ret'];
 
   const root = document.querySelector<HTMLElement>('[data-hero3d]')!;
   const canvas = root.querySelector('canvas')!;
@@ -174,7 +173,7 @@ const ARC = 'M8 44 Q220 -4 432 44';
     });
   }
 
-  function captionFor(phase: string, t: number, soundDelay: number, padKm: string, ret: Ret) {
+  function captionFor({ phase, t, tracking, ret }: Hud, soundDelay: number, padKm: string) {
     if (phase === 'idle') return IDLE_CAPTION;
     if (ret) {
       const b = ret.b;
@@ -189,7 +188,7 @@ const ARC = 'M8 44 Q220 -4 432 44';
     if (t < IGNITION) return 'Terminal count.';
     if (t < IGNITION + soundDelay) return 'Ignition. 33 Raptors.';
     if (t < TOWER_CLEAR) return `Sound arrives ${soundDelay.toFixed(1)} s after ignition, from ${padKm} km away.`;
-    if (t < MACH_1) return 'Tower cleared.';
+    if (t < MACH_1) return tracking ? 'Tracking from the north beach.' : 'Tower cleared.';
     return 'Mach 1.';
   }
 
@@ -330,7 +329,7 @@ const ARC = 'M8 44 Q220 -4 432 44';
         labels.forEach((l, i) => l.classList.toggle('shown', run && i === labelled));
         enginesEl.dataset.lit = String(run ? [0, 0.3, 0.6].filter((d) => h.t >= IGNITION + d).length : 0);
         shipEnginesEl.dataset.lit = String(ret?.engines ?? 0);
-        const text = captionFor(h.phase, h.t, soundDelay, ((hero?.padDistance ?? 0) / 1000).toFixed(1), ret);
+        const text = captionFor(h, soundDelay, ((hero?.padDistance ?? 0) / 1000).toFixed(1));
         if (caption.textContent !== text) caption.textContent = text;
 
         if (h.phase !== lastPhase || caught !== lastCaught) {

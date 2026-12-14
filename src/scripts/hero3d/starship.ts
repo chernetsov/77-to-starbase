@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { boosterExhaust } from './ascent';
 import { Batch, canvasTexture, hexTileTexture, mat4, panelTexture, ringTexture, splitByNormal } from './procedural';
 
 // Starship V3 / Block 3 stack, in meters: 9 m diameter, Super Heavy ≈72 m, Ship ≈52 m, 124.4 m total.
@@ -44,7 +45,7 @@ export const SHIP_QD_Y = 2.2;
 // its windward heat shield faces φ = π, and the aft flaps sit on the seams at φ = ±π/2.
 const LEEWARD_FWD_FLAP = THREE.MathUtils.degToRad(70);
 /** Where the heat shield ends, as an angle from the leeward centreline: on the tanks, and round the forward flap roots. */
-const TILE_EDGE = THREE.MathUtils.degToRad(68);
+export const TILE_EDGE = THREE.MathUtils.degToRad(68);
 const TILE_EDGE_NOSE = THREE.MathUtils.degToRad(56);
 /** The two leeward raceways sit this far either side of the centreline. */
 const RACEWAY_PHI = THREE.MathUtils.degToRad(17.5);
@@ -286,6 +287,12 @@ function catchPin(hullR: (dy: number) => number) {
   return { block, bearing, struts: mergeGeometries(struts.map((g) => (g.index ? g.toNonIndexed() : g))), doubler };
 }
 
+// Radius, azimuth and scale, shared by the bells and the luminous roots of the jets.
+const bells: [number, number, number][] = [];
+for (let i = 0; i < 3; i++) bells.push([0.95, (i / 3) * Math.PI * 2 + Math.PI / 2, 1]);
+for (let i = 0; i < 10; i++) bells.push([2.45, (i / 10) * Math.PI * 2, 1]);
+for (let i = 0; i < 20; i++) bells.push([3.88, ((i + 0.5) / 20) * Math.PI * 2, 0.94]);
+
 function engineBell() {
   const pts = [
     [0.2, 1.5],
@@ -449,10 +456,6 @@ export function buildStack(env: THREE.Texture | null) {
   }
 
   // 33 Raptor 3s: no engine shrouds on V3, so the bells sit bare under the thrust puck.
-  const bells: [number, number, number][] = [];
-  for (let i = 0; i < 3; i++) bells.push([0.95, (i / 3) * Math.PI * 2 + Math.PI / 2, 1]);
-  for (let i = 0; i < 10; i++) bells.push([2.45, (i / 10) * Math.PI * 2, 1]);
-  for (let i = 0; i < 20; i++) bells.push([3.88, ((i + 0.5) / 20) * Math.PI * 2, 0.94]);
   const bellMat = new THREE.MeshStandardMaterial({ color: 0x3d3532, metalness: 0.75, roughness: 0.42, side: THREE.DoubleSide });
   if (env) bellMat.envMap = env;
   const engines = new THREE.InstancedMesh(engineBell(), bellMat, bells.length);
@@ -1462,27 +1465,11 @@ export function buildShipFlames(rig: ShipRig) {
 
 export function buildPlume() {
   const g = new THREE.Group();
-  const mk = (rTop: number, rBot: number, len: number, color: number, falloff: number, parent: THREE.Object3D = g, turn = 0) =>
-    flameCone(parent, rTop, rBot, len, color, falloff, turn);
   // The flame is drawn twice: once before the steam and dust (so the cloud swallows it near the pad) and once
   // after (so it reads over the vapor trail higher up). Additive blending lets update() crossfade between the
   // two as the stack climbs, instead of flipping the draw order in one frame.
-  const layer = (order: number) => {
-    const mats = [
-      mk(R * 0.92, R * 1.6, 70, 0xfff6dc, 0.6),
-      mk(R * 1.0, R * 2.8, 160, 0xffb04a, 1.1),
-      mk(R * 1.1, R * 4.5, 280, 0xff7426, 1.8),
-    ];
-    for (const o of g.children.slice(-3)) {
-      o.renderOrder = order;
-      // Inside the pad cloud the flame lights the steam rather than shining through it, so only the copy
-      // drawn over the vapor blooms.
-      if (order === 0) o.layers.disable(FLAME_LAYER);
-    }
-    return mats;
-  };
-  const under = layer(0);
-  const over = layer(3);
+  const exhaust = boosterExhaust(bells, FLAME_LAYER);
+  g.add(exhaust.group);
 
   // Exhaust turned by the flame bucket and thrown out both ends of the trench. It stays on the pad while
   // the stack climbs, so it is re-anchored in world space every update (the main pad sits at the origin).
@@ -1490,7 +1477,7 @@ export function buildPlume() {
   g.add(trench);
   const trenchMats: THREE.ShaderMaterial[] = [];
   for (const turn of [Math.PI / 2, -Math.PI / 2]) {
-    trenchMats.push(mk(2.6, 3.6, 24, 0xfff0d0, 0.8, trench, turn), mk(3.4, 5.6, 48, 0xffa040, 1.4, trench, turn));
+    trenchMats.push(flameCone(trench, 2.6, 3.6, 24, 0xfff0d0, 0.8, turn), flameCone(trench, 3.4, 5.6, 48, 0xffa040, 1.4, turn));
   }
   trench.traverse((o) => o.layers.disable(FLAME_LAYER));
   const parentPos = new THREE.Vector3();
@@ -1500,11 +1487,7 @@ export function buildPlume() {
     group: g,
     /** `clear` is how far the flame has risen out of the pad cloud: 0 = drawn under it, 1 = over it. */
     update(time: number, power: number, clear = 1) {
-      under.forEach((m, i) => {
-        m.uniforms.uTime.value = over[i].uniforms.uTime.value = time;
-        m.uniforms.uPower.value = power * (1 - clear);
-        over[i].uniforms.uPower.value = power * clear;
-      });
+      exhaust.update(time, power, clear);
       const parent = g.parent;
       if (!parent) return;
       parent.getWorldPosition(parentPos);

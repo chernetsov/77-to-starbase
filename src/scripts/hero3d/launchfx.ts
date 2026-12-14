@@ -313,7 +313,12 @@ export function createLaunchFx(lowPower: boolean) {
         const kind = Math.floor(s[o + META] / 4);
         // Trails thin out over their whole life, so the oldest end dissolves to nothing.
         const fade = kind === TRAIL || kind === VENT ? Math.pow(1 - age / life, 1.6) : 1 - smooth(age, life * 0.5, life);
-        const alpha = s[o + ALPHA] * smooth(age, 0, kind === STEAM ? 0.8 : kind === BURN ? 1.5 : kind === VENT ? 0.08 : 0.3) * fade;
+        // Leave the hot, transparent part of the jet clear. The moisture behind it condenses
+        // progressively farther down the wake as the vehicle picks up speed.
+        let onset = smooth(age, 0, kind === STEAM ? 0.8 : kind === BURN ? 1.5 : kind === VENT ? 0.08 : 0.3);
+        if (kind === EXHAUST) onset = smooth(age, 0.25, 1.2);
+        if (kind === TRAIL && s[o + HEAT] > 0) onset = smooth(age, 0.45, 1.6);
+        const alpha = s[o + ALPHA] * onset * fade;
         const heat = s[o + HEAT] * Math.exp(-age * (kind === STEAM ? 2 : 2.5));
         const y = s[o + Y];
         const shade = kind === STEAM ? 0.7 + 0.3 * Math.min(1, y / 140) : kind === EXHAUST || kind === BURN ? 0.93 : kind === VENT ? 1.04 : 1;
@@ -336,7 +341,7 @@ export function createLaunchFx(lowPower: boolean) {
  * Frost on the propellant tanks of a fueled stack: soft-edged white bands with drip streaks, sitting
  * just proud of the hull. `bands` are [bottom, top] heights above the booster base.
  */
-export function buildFrost(radius: number, bands: [number, number][]) {
+export function buildFrost(radius: number, bands: [number, number][], halfArc = Math.PI) {
   const c = document.createElement('canvas');
   c.width = 256;
   c.height = 256;
@@ -371,7 +376,9 @@ export function buildFrost(radius: number, bands: [number, number][]) {
   });
   const g = new THREE.Group();
   for (const [y0, y1] of bands) {
-    const m = new THREE.Mesh(new THREE.CylinderGeometry(radius * 1.006, radius * 1.006, y1 - y0, 64, 1, true), mat);
+    // Only bare steel frosts over. The ship's exposed steel is centred on local +x.
+    const shell = new THREE.CylinderGeometry(radius * 1.006, radius * 1.006, y1 - y0, 64, 1, true, Math.PI / 2 - halfArc, 2 * halfArc);
+    const m = new THREE.Mesh(shell, mat);
     m.position.y = (y0 + y1) / 2;
     g.add(m);
   }
